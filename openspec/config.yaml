@@ -1,0 +1,31 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  Gather 是面向个人的 LLM 网关。阅读 AGENTS.md、docs/开发路线图.md 和 docs/LLM 路由网关架构设计 v3.md 对应章节。
+  Desktop 与 Server 共用 Go Core、管理 API 和前端。持续巡检与智能路由不依赖 AI。
+  以一次合法业务请求能否完整完成为准。用户授权、数据去向、资源绑定和协议语义优先于可用性。
+  普通生成仅在明确未送达且尚未向下游提交时允许换路。不可重复生成、拼接输出或擅自切换模型。
+  上游凭证、下游调用令牌、管理身份分离。默认不记录正文和密钥，不用真实公益站跑测试。
+  个人首版不设调用费用上限，不做桌面远程管理。巡检有独立上限，扩展功能按路线图后置。
+
+rules:
+  proposal:
+    - 说明所处里程碑、用户能观察到的结果、非目标和依赖。能力名使用小写短横线。
+  design:
+    - 说明模块职责、关键决策与取舍、故障处理、持久化影响和回退路径，区分既有事实与设计选择。
+  specs:
+    - 每条 Requirement 使用 SHALL 或 MUST，配至少一个可复验的 Scenario，保留 WHEN 和 THEN。涉及权限或失败时写出禁止发生的副作用。
+  tasks:
+    - 任务按依赖排序，使用编号复选框。关联能力或场景，给出验证命令和预期证据。未执行的工作不勾选。
+
+operations:
+  apply:
+    guidance:
+      - 按变更范围实现，用本地假上游验证相关故障场景。记录实际运行的命令、结果和未验证项。
+  archive:
+    guidance:
+      - 核对实现、测试、任务状态和增量规范，说明仍未交付的范围。
