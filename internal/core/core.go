@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/achenglike/gather/internal/admin"
+	"github.com/achenglike/gather/internal/gateway"
 	"github.com/achenglike/gather/internal/store"
 )
 
@@ -24,14 +25,16 @@ type runtime struct {
 	lock       *os.File
 	listener   net.Listener
 	private    net.Listener
+	business   net.Listener
 	management *admin.Service
+	gateway    *gateway.Service
 	state      *store.Store
 	log        *slog.Logger
 	draining   atomic.Bool
 	unhealthy  atomic.Bool
 }
 
-type Options struct{ AdminEndpoint, MasterKeyFile string }
+type Options struct{ AdminEndpoint, MasterKeyFile, GatewayConfig string }
 
 func Run(ctx context.Context, listen, dir string, log *slog.Logger) error {
 	return RunWithOptions(ctx, listen, dir, log, Options{})
@@ -61,50 +64,18 @@ func startConfigured(ctx context.Context, addr, dir string, log *slog.Logger, op
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cfg, err := gateway.LoadConfig(opts.GatewayConfig)
+	if err != nil {
+		return nil, err
+	}
 	lock, err := store.Lock(dir)
 	if err != nil {
 		return nil, err
 	}
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp4", addr)
-	if err != nil {
-		lock.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, syscall.EADDRINUSE) {
-			return nil, errors.New("port_in_use")
-		}
-		return nil, errors.New("listen_failed")
-	}
-	db, err := open(ctx, dir)
-	if err != nil {
-		ln.Close()
-		lock.Close()
-		return nil, err
-	}
-	if db.Unclean {
-		log.Warn("unclean_shutdown", "reason", "previous_run_interrupted")
-	}
-	r := &runtime{listener: ln, lock: lock, state: db, log: log}
-	ready := r.check(ctx)
-	if err := ctx.Err(); err != nil {
-		if closeErr := r.cancelStartup(); closeErr != nil {
-			return nil, closeErr
-		}
-		return nil, err
-	}
-	if !ready {
-		ln.Close()
-		db.Close(false)
-		lock.Close()
-		return nil, store.ErrState
-	}
-	r.management, err = admin.New(ctx, db, dir, opts.MasterKeyFile, opts.AdminEndpoint != "")
-	if err == nil && opts.AdminEndpoint != "" {
-		r.private, err = admin.Listen(opts.AdminEndpoint)
-	}
-	if err != nil || ctx.Err() != nil {
+	r := &runtime{lock: lock, log: log}
+	// Reserve the ports and check the saved alias targets before Open can
+	// create a database, migrate it or update the running marker.
+	if err := r.initialize(ctx, addr, dir, open, opts, cfg); err != nil || ctx.Err() != nil {
 		if closeErr := r.cancelStartup(); closeErr != nil {
 			return nil, closeErr
 		}
@@ -116,13 +87,80 @@ func startConfigured(ctx context.Context, addr, dir string, log *slog.Logger, op
 	return r, nil
 }
 
+func listenTCP(ctx context.Context, network, addr string) (net.Listener, error) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, network, addr)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return nil, errors.New("port_in_use")
+	}
+	if err != nil {
+		return nil, errors.New("listen_failed")
+	}
+	return ln, nil
+}
+
+func (r *runtime) initialize(ctx context.Context, addr, dir string, open func(context.Context, string) (*store.Store, error), opts Options, cfg gateway.Config) error {
+	var err error
+	r.listener, err = listenTCP(ctx, "tcp4", addr)
+	if err != nil {
+		return err
+	}
+	if cfg.Listen != "" {
+		r.business, err = listenTCP(ctx, "tcp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+	}
+	if len(cfg.Aliases) > 0 {
+		versions, err := store.ChannelEndpointVersions(ctx, dir)
+		if err != nil {
+			return err
+		}
+		if err := cfg.ValidateEndpoints(versions); err != nil {
+			return err
+		}
+	}
+	r.state, err = open(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if r.state.Unclean {
+		r.log.Warn("unclean_shutdown", "reason", "previous_run_interrupted")
+	}
+	if !r.check(ctx) {
+		return store.ErrState
+	}
+	r.management, err = admin.New(ctx, r.state, dir, opts.MasterKeyFile, opts.AdminEndpoint != "")
+	if err != nil {
+		return err
+	}
+	if opts.AdminEndpoint != "" {
+		r.private, err = admin.Listen(opts.AdminEndpoint)
+		if err != nil {
+			return err
+		}
+	}
+	if r.business != nil {
+		r.gateway = gateway.New(cfg, r.management, r.log)
+	}
+	return nil
+}
+
 func (r *runtime) cancelStartup() error {
-	r.listener.Close()
+	if r.listener != nil {
+		r.listener.Close()
+	}
 	if r.private != nil {
 		r.private.Close()
 	}
-	// Preserve evidence of a previous crash if this run never became ready.
-	err := r.state.Close(!r.state.Unclean)
+	if r.business != nil {
+		r.business.Close()
+	}
+	var err error
+	if r.state != nil {
+		// Preserve evidence of a previous crash if this run never became ready.
+		err = r.state.Close(!r.state.Unclean)
+	}
 	if r.lock.Close() != nil && err == nil {
 		return store.ErrDirectory
 	}
@@ -190,6 +228,10 @@ func (r *runtime) serve(ctx context.Context, handler http.Handler, timeout time.
 		listeners = append(listeners, r.private)
 		handlers = append(handlers, r.management)
 	}
+	if r.business != nil {
+		listeners = append(listeners, r.business)
+		handlers = append(handlers, r.gateway)
+	}
 	servers := make([]*http.Server, len(listeners))
 	done := make(chan error, len(listeners))
 	for i, ln := range listeners {
@@ -201,6 +243,9 @@ func (r *runtime) serve(ctx context.Context, handler http.Handler, timeout time.
 			IdleTimeout:       30 * time.Second,
 			WriteTimeout:      15 * time.Second,
 			ErrorLog:          log.New(io.Discard, "", 0),
+		}
+		if ln == r.business {
+			srv.WriteTimeout = gateway.RequestTimeout + 15*time.Second
 		}
 		servers[i] = srv
 		go func() { done <- srv.Serve(ln) }()

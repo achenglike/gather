@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -83,8 +84,13 @@ func (s *Service) authorization(ctx context.Context, c Channel, key int64) (stri
 	if err != nil {
 		return "", err
 	}
+	return s.bearer(ctx, current, k)
+}
+
+// The caller holds mu and has checked either probe or business permission.
+func (s *Service) bearer(ctx context.Context, current Channel, k Credential) (string, error) {
 	var plain []byte
-	err = s.db.Transaction(ctx, func(tx *sql.Tx) error {
+	err := s.db.Transaction(ctx, func(tx *sql.Tx) error {
 		var err error
 		plain, err = s.unseal(tx, current, k)
 		return err
@@ -104,11 +110,16 @@ func (s *Service) authorization(ctx context.Context, c Channel, key int64) (stri
 type guardedConn struct {
 	net.Conn
 	check func() error
+	sent  *atomic.Bool
 }
 
 func (c *guardedConn) Write(b []byte) (int, error) {
 	if err := c.check(); err != nil {
 		return 0, err
+	}
+	// Once a TLS write starts even an error cannot rule out delivery.
+	if c.sent != nil {
+		c.sent.Store(true)
 	}
 	return c.Conn.Write(b)
 }
@@ -131,7 +142,7 @@ func (s *Service) directory(ctx context.Context, c Channel, key int64) (outcome,
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Gather")
 	req.Close = true
-	guarded := &guardedConn{conn, func() error {
+	guarded := &guardedConn{Conn: conn, check: func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		_, _, err := s.authorized(ctx, c.ID, c.Version, key)

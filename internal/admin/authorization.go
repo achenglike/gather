@@ -121,6 +121,10 @@ func (s *Service) permits(a application, t Target) bool {
 func (s *Service) Authorize(headers []string, limits Limits) (Access, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.authorize(headers, limits)
+}
+
+func (s *Service) authorize(headers []string, limits Limits) (Access, error) {
 	a, err := s.authenticate(headers)
 	if err != nil {
 		return Access{}, err
@@ -143,6 +147,10 @@ func (s *Service) Authorize(headers []string, limits Limits) (Access, error) {
 func (s *Service) Recheck(access Access, target Target, current Limits) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.recheck(access, target, current)
+}
+
+func (s *Service) recheck(access Access, target Target, current Limits) error {
 	if !s.Ready() {
 		return recoveryRequired
 	}
@@ -161,4 +169,27 @@ func (s *Service) Recheck(access Access, target Target, current Limits) error {
 		return forbidden
 	}
 	return nil
+}
+
+// Catalog takes one consistent snapshot without probing the site. Presence
+// means authorized. The value only reports whether directory evidence is fresh.
+func (s *Service) Catalog(headers []string, limits Limits) (map[Target]bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	access, err := s.authorize(headers, limits)
+	if err != nil && err != forbidden {
+		return nil, err
+	}
+	result := make(map[Target]bool, len(access.targets))
+	now := s.now()
+	for _, target := range access.targets {
+		for _, key := range s.channels[target.ChannelID].Credentials {
+			if key.State == "active" && key.EndpointVersion == target.EndpointVersion {
+				age := now.Sub(time.UnixMilli(key.CheckedAt))
+				result[target] = key.Result == "ok" && age >= 0 && age < evidenceTTL
+				break
+			}
+		}
+	}
+	return result, nil
 }

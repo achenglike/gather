@@ -23,8 +23,12 @@ const (
 
 type Upstream struct {
 	*httptest.Server
-	Received  atomic.Int64
-	Completed atomic.Int64
+	Received   atomic.Int64
+	Completed  atomic.Int64
+	Bytes      atomic.Int64
+	FirstWrite chan struct{}
+	Body       chan []byte
+	Headers    chan http.Header
 
 	// Accepted and Finished track the first request; counters cover all requests.
 	Accepted    chan struct{}
@@ -36,14 +40,26 @@ type Upstream struct {
 }
 
 func New(mode Mode) *Upstream {
-	u := &Upstream{Accepted: make(chan struct{}), Finished: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
+	u := &Upstream{
+		Accepted: make(chan struct{}), Finished: make(chan struct{}), FirstWrite: make(chan struct{}),
+		Body: make(chan []byte, 1), Headers: make(chan http.Header, 1),
+		release: make(chan struct{}), closed: make(chan struct{}),
+	}
 	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
 			return
 		}
-		if u.Received.Add(1) == 1 {
+		u.Bytes.Add(int64(len(body)))
+		first := u.Received.Add(1) == 1
+		if first {
+			u.Body <- body
+			u.Headers <- r.Header.Clone()
 			close(u.Accepted)
 			defer close(u.Finished)
+		}
+		if first && mode != Delayed {
+			close(u.FirstWrite)
 		}
 		switch mode {
 		case Limited:
@@ -57,6 +73,9 @@ func New(mode Mode) *Upstream {
 			case <-u.closed:
 				return
 			case <-u.release:
+				if first {
+					close(u.FirstWrite)
+				}
 			}
 		case BrokenStream:
 			w.Header().Set("Content-Type", "text/event-stream")

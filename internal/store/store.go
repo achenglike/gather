@@ -49,7 +49,7 @@ func open(ctx context.Context, dir string, steps []string) (*Store, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, "gather.db")
-	current, err := preflight(ctx, path, len(steps))
+	current, err := inspect(ctx, path, len(steps), checkIntegrity)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,8 @@ func open(ctx context.Context, dir string, steps []string) (*Store, error) {
 	return s, nil
 }
 
-func preflight(ctx context.Context, path string, latest int) (int, error) {
+// inspect opens only an existing database, without applying migrations.
+func inspect(ctx context.Context, path string, latest int, check func(context.Context, *sql.DB, int) error) (int, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		// A missing main file with recovery data is not a fresh directory.
@@ -129,23 +130,27 @@ func preflight(ctx context.Context, path string, latest int) (int, error) {
 	if version < 0 || version > latest {
 		return 0, ErrVersion
 	}
+	return version, check(ctx, db, version)
+}
+
+func checkIntegrity(ctx context.Context, db *sql.DB, version int) error {
 	var result string
-	if err = db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil || result != "ok" {
-		return 0, ErrCorrupt
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil || result != "ok" {
+		return ErrCorrupt
 	}
 	// A fresh file may be left at version zero by a failed first migration.
 	if version == 0 {
 		var count int
-		if err = db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil || count != 0 {
-			return 0, ErrCorrupt
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil || count != 0 {
+			return ErrCorrupt
 		}
 	} else {
 		var valid int
-		if err = db.QueryRowContext(ctx, "SELECT count(*)=1 AND id=1 AND running IN (0,1) FROM runtime").Scan(&valid); err != nil || valid != 1 {
-			return 0, ErrCorrupt
+		if err := db.QueryRowContext(ctx, "SELECT count(*)=1 AND id=1 AND running IN (0,1) FROM runtime").Scan(&valid); err != nil || valid != 1 {
+			return ErrCorrupt
 		}
 	}
-	return version, nil
+	return nil
 }
 
 func migrate(ctx context.Context, db *sql.DB, version int, step string) error {
