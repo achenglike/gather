@@ -1,0 +1,8 @@
+/gather
+/gather.exe
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.DS_Store
