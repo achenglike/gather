@@ -120,12 +120,12 @@ func TestMigrationRollback(t *testing.T) {
 		t.Fatal("partial migration", err, count)
 	}
 	stop(t, s, true)
-	fixed, err := open(t.Context(), dir, []string{"INVALID IF REPLAYED", "INVALID IF REPLAYED", "CREATE TABLE partial(x)"})
+	fixed, err := open(t.Context(), dir, []string{"INVALID IF REPLAYED", "INVALID IF REPLAYED", "INVALID IF REPLAYED", "CREATE TABLE partial(x)"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var v int
-	if err = fixed.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 3 {
+	if err = fixed.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 4 {
 		t.Fatal(v, err)
 	}
 	stop(t, fixed, true)
@@ -212,7 +212,7 @@ func TestV1UpgradeAndRollback(t *testing.T) {
 	for range 2 {
 		s := start(t, dir, false)
 		var n int
-		if err = s.db.QueryRow("SELECT (SELECT count(*) FROM admin)+(SELECT count(*) FROM channels)+(SELECT count(*) FROM credentials)+(SELECT count(*) FROM audit)").Scan(&n); err != nil || n != 0 || s.version != 2 {
+		if err = s.db.QueryRow("SELECT (SELECT count(*) FROM admin)+(SELECT count(*) FROM channels)+(SELECT count(*) FROM credentials)+(SELECT count(*) FROM audit)").Scan(&n); err != nil || n != 0 || s.version != 3 {
 			t.Fatal(n, err, s.version)
 		}
 		stop(t, s, true)
@@ -225,6 +225,53 @@ func TestV1UpgradeAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	old, err = open(t.Context(), restored, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop(t, old, true)
+}
+
+func TestV2UpgradeAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	old, err := open(t.Context(), dir, migrations[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = old.db.Exec(`INSERT INTO admin VALUES(1,zeroblob(32));
+ INSERT INTO channels VALUES('a','A','acct','https://example.org',1,'pending',1,0,'none','',1);
+ INSERT INTO audit(action,channel) VALUES('create','a')`); err != nil {
+		t.Fatal(err)
+	}
+	stop(t, old, true)
+	backup := t.TempDir()
+	if err = os.CopyFS(backup, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) < 3 {
+		t.Fatal("missing v3")
+	}
+	bad := append([]string(nil), migrations[:3]...)
+	bad[2] += " INSERT INTO missing VALUES(1)"
+	if _, err = open(t.Context(), dir, bad); err != ErrMigration {
+		t.Fatal(err)
+	}
+	for range 2 {
+		s := start(t, dir, false)
+		var n int
+		err = s.db.QueryRow(`SELECT count(*) FROM admin, channels JOIN audit ON audit.channel=channels.id WHERE audit.application='' AND audit.token_version=0 AND NOT EXISTS(SELECT 1 FROM applications) AND NOT EXISTS(SELECT 1 FROM app_targets)`).Scan(&n)
+		if err != nil || n != 1 || s.version != 3 {
+			t.Fatal(n, err, s.version)
+		}
+		stop(t, s, true)
+	}
+	if _, err = open(t.Context(), dir, migrations[:2]); err != ErrVersion {
+		t.Fatal(err)
+	}
+	restored := t.TempDir()
+	if err = os.CopyFS(restored, os.DirFS(backup)); err != nil {
+		t.Fatal(err)
+	}
+	old, err = open(t.Context(), restored, migrations[:2])
 	if err != nil {
 		t.Fatal(err)
 	}

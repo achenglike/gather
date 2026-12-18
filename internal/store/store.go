@@ -23,6 +23,7 @@ var migrations = []string{
  );
  INSERT INTO runtime VALUES(1,0);`,
 	managementSchema,
+	applicationSchema,
 }
 
 type Store struct {

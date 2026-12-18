@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 )
 
 const algorithm = "AES-256-GCM-v1"
@@ -134,7 +135,7 @@ func (s *Service) checkKeys(tx *sql.Tx) error {
 }
 
 func (s *Service) validSecret(v string) bool {
-	if v == "" || len(v) > 8192 || s.id.accepts(v) || subtle.ConstantTimeCompare([]byte(v), s.master) == 1 {
+	if strings.HasPrefix(v, appPrefix) || v == "" || len(v) > 8192 || s.id.accepts(v) || subtle.ConstantTimeCompare([]byte(v), s.master) == 1 {
 		return false
 	}
 	for _, r := range v {

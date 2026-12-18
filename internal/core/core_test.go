@@ -192,12 +192,12 @@ func TestReadiness(t *testing.T) {
 	check("/v1/models", 404)
 	check("/livez", 200)
 	check("/readyz", 200)
-	for _, q := range []string{"PRAGMA user_version=9", "PRAGMA user_version=2", "UPDATE runtime SET running=0", "UPDATE runtime SET running=1"} {
+	for _, q := range []string{"PRAGMA user_version=9", "PRAGMA user_version=3", "UPDATE runtime SET running=0", "UPDATE runtime SET running=1"} {
 		if _, err = db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 		check("/livez", 200)
-		if q == "PRAGMA user_version=2" || q == "UPDATE runtime SET running=1" {
+		if q == "PRAGMA user_version=3" || q == "UPDATE runtime SET running=1" {
 			check("/readyz", 200)
 		} else {
 			check("/readyz", 503)

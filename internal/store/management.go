@@ -57,3 +57,22 @@ func (s *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	return nil
 }
+
+// Grants retain the endpoint version the administrator actually approved.
+const applicationSchema = `
+CREATE TABLE applications (
+ id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('enabled','disabled','revoked')),
+ expires_at TEXT NOT NULL, token_version INTEGER NOT NULL CHECK(token_version>0),
+ digest BLOB,
+ CHECK((state='revoked' AND digest IS NULL) OR
+       (state!='revoked' AND digest IS NOT NULL AND length(digest)=32))
+);
+CREATE TABLE app_targets (
+ application TEXT NOT NULL REFERENCES applications(id),
+ channel TEXT NOT NULL REFERENCES channels(id),
+ endpoint_version INTEGER NOT NULL CHECK(endpoint_version>0),
+ PRIMARY KEY(application,channel)
+);
+ALTER TABLE audit ADD COLUMN application TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;`

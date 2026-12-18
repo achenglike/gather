@@ -35,6 +35,13 @@ func (s *Service) confirm(ctx context.Context, version int64, recoveryID string)
 		if !reflect.DeepEqual(channels, s.channels) {
 			return conflict
 		}
+		apps, err := loadApplications(tx, channels, "")
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(apps, s.apps) {
+			return conflict
+		}
 		if err := s.checkKeys(tx); err != nil {
 			return err
 		}
