@@ -1,0 +1,59 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+)
+
+// Endpoint and permission fields change together with the channel revision.
+// Each credential retains its original endpoint revision even after a move.
+const managementSchema = `
+CREATE TABLE admin (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ digest BLOB NOT NULL CHECK(length(digest)=32)
+);
+CREATE TABLE channels (
+ id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, account TEXT NOT NULL,
+ endpoint TEXT NOT NULL, endpoint_version INTEGER NOT NULL,
+ trust TEXT NOT NULL, enabled INTEGER NOT NULL, probe INTEGER NOT NULL,
+ business TEXT NOT NULL, private_ip TEXT NOT NULL,
+ version INTEGER NOT NULL
+);
+CREATE TABLE credentials (
+ channel TEXT NOT NULL, version INTEGER NOT NULL, endpoint_version INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('candidate','active','revoked')),
+ algorithm TEXT NOT NULL, wrapped_key BLOB, ciphertext BLOB,
+ checked_at INTEGER NOT NULL DEFAULT 0, checked_version INTEGER NOT NULL DEFAULT 0,
+ result TEXT NOT NULL DEFAULT '', models INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(channel,version)
+);
+CREATE UNIQUE INDEX one_active ON credentials(channel) WHERE state='active';
+CREATE TABLE audit (
+ revision INTEGER PRIMARY KEY, created INTEGER NOT NULL DEFAULT (unixepoch()),
+ action TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '',
+ version INTEGER NOT NULL DEFAULT 0, credential INTEGER NOT NULL DEFAULT 0
+);`
+
+// Transaction runs a short local operation against the same single connection
+// as the runtime marker. Callers must not perform network I/O in the callback.
+func (s *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	if !s.sameFile() {
+		return ErrState
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ErrState
+	}
+	defer tx.Rollback()
+	var v, running int
+	if err = tx.QueryRow("SELECT user_version,running FROM pragma_user_version,runtime WHERE id=1").Scan(&v, &running); err != nil || v != s.version || running != 1 {
+		return ErrState
+	}
+	if err = fn(tx); err != nil {
+		return err
+	}
+	if !s.sameFile() || tx.Commit() != nil {
+		return ErrState
+	}
+	return nil
+}

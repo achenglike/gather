@@ -22,6 +22,7 @@ var migrations = []string{
  running INTEGER NOT NULL CHECK (running IN (0,1))
  );
  INSERT INTO runtime VALUES(1,0);`,
+	managementSchema,
 }
 
 type Store struct {

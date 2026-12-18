@@ -14,23 +14,32 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/achenglike/gather/internal/admin"
 	"github.com/achenglike/gather/internal/store"
 )
 
 const drainTimeout = 10 * time.Second
 
 type runtime struct {
-	lock      *os.File
-	listener  net.Listener
-	state     *store.Store
-	log       *slog.Logger
-	draining  atomic.Bool
-	unhealthy atomic.Bool
+	lock       *os.File
+	listener   net.Listener
+	private    net.Listener
+	management *admin.Service
+	state      *store.Store
+	log        *slog.Logger
+	draining   atomic.Bool
+	unhealthy  atomic.Bool
 }
 
+type Options struct{ AdminEndpoint, MasterKeyFile string }
+
 func Run(ctx context.Context, listen, dir string, log *slog.Logger) error {
+	return RunWithOptions(ctx, listen, dir, log, Options{})
+}
+
+func RunWithOptions(ctx context.Context, listen, dir string, log *slog.Logger, opts Options) error {
 	log.Info("starting")
-	r, err := start(ctx, listen, dir, log, store.Open)
+	r, err := startConfigured(ctx, listen, dir, log, store.Open, opts)
 	if errors.Is(err, context.Canceled) {
 		log.Info("startup_canceled")
 		return nil
@@ -45,6 +54,10 @@ func Run(ctx context.Context, listen, dir string, log *slog.Logger) error {
 // start returns only fixed error categories. Never propagate a driver or OS
 // error into diagnostics.
 func start(ctx context.Context, addr, dir string, log *slog.Logger, open func(context.Context, string) (*store.Store, error)) (*runtime, error) {
+	return startConfigured(ctx, addr, dir, log, open, Options{})
+}
+
+func startConfigured(ctx context.Context, addr, dir string, log *slog.Logger, open func(context.Context, string) (*store.Store, error), opts Options) (*runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -87,11 +100,27 @@ func start(ctx context.Context, addr, dir string, log *slog.Logger, open func(co
 		lock.Close()
 		return nil, store.ErrState
 	}
+	r.management, err = admin.New(ctx, db, dir, opts.MasterKeyFile, opts.AdminEndpoint != "")
+	if err == nil && opts.AdminEndpoint != "" {
+		r.private, err = admin.Listen(opts.AdminEndpoint)
+	}
+	if err != nil || ctx.Err() != nil {
+		if closeErr := r.cancelStartup(); closeErr != nil {
+			return nil, closeErr
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
 	return r, nil
 }
 
 func (r *runtime) cancelStartup() error {
 	r.listener.Close()
+	if r.private != nil {
+		r.private.Close()
+	}
 	// Preserve evidence of a previous crash if this run never became ready.
 	err := r.state.Close(!r.state.Unclean)
 	if r.lock.Close() != nil && err == nil {
@@ -103,10 +132,14 @@ func (r *runtime) cancelStartup() error {
 func (r *runtime) check(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	return r.state.Check(ctx)
+	return (r.management == nil || r.management.Ready()) && r.state.Check(ctx)
 }
 
 func (r *runtime) health(w http.ResponseWriter, req *http.Request) {
+	if req.URL.Path != "/livez" && req.URL.Path != "/readyz" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
 	if req.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -134,9 +167,6 @@ func (r *runtime) health(w http.ResponseWriter, req *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-	default:
-		w.WriteHeader(http.StatusNotFound)
-		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -154,43 +184,65 @@ func (r *runtime) serve(ctx context.Context, handler http.Handler, timeout time.
 	// tree so they can finish until the deadline.
 	requests, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	srv := &http.Server{
-		Handler:           handler,
-		BaseContext:       func(net.Listener) context.Context { return requests },
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       5 * time.Second,
-		IdleTimeout:       30 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		ErrorLog:          log.New(io.Discard, "", 0),
+	listeners := []net.Listener{r.listener}
+	handlers := []http.Handler{handler}
+	if r.private != nil {
+		listeners = append(listeners, r.private)
+		handlers = append(handlers, r.management)
 	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(r.listener) }()
-	r.log.Info("ready", "listen", r.listener.Addr().String(), "sqlite", r.state.SQLite)
+	servers := make([]*http.Server, len(listeners))
+	done := make(chan error, len(listeners))
+	for i, ln := range listeners {
+		srv := &http.Server{
+			Handler:           handlers[i],
+			BaseContext:       func(net.Listener) context.Context { return requests },
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			ErrorLog:          log.New(io.Discard, "", 0),
+		}
+		servers[i] = srv
+		go func() { done <- srv.Serve(ln) }()
+	}
+	event := "ready"
+	if !r.management.Ready() {
+		event = "recovery_required"
+	}
+	r.log.Info(event, "listen", r.listener.Addr().String(), "sqlite", r.state.SQLite)
 	var failure error
 	select {
 	case <-ctx.Done():
 		r.draining.Store(true)
 		r.log.Info("draining")
 		drain, stop := context.WithTimeout(context.Background(), timeout)
-		err := srv.Shutdown(drain)
+		stopped := make(chan error, len(servers))
+		for _, srv := range servers {
+			go func() { stopped <- srv.Shutdown(drain) }()
+		}
+		for range servers {
+			err := <-stopped
+			if errors.Is(err, context.DeadlineExceeded) {
+				failure = errors.New("drain_timeout")
+			} else if err != nil {
+				failure = errors.New("shutdown_failed")
+			}
+			if !errors.Is(<-done, http.ErrServerClosed) {
+				failure = errors.New("serve_failed")
+			}
+		}
 		stop()
-		if errors.Is(err, context.DeadlineExceeded) {
-			failure = errors.New("drain_timeout")
-		} else if err != nil {
-			failure = errors.New("shutdown_failed")
-		}
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
-			failure = errors.New("serve_failed")
-		}
 	case <-done:
 		r.draining.Store(true)
 		failure = errors.New("serve_failed")
 	}
 	if failure != nil {
 		cancel()
-		srv.Close()
+		for _, srv := range servers {
+			srv.Close()
+		}
 	}
-	if err := r.state.Close(failure == nil); err != nil && failure == nil {
+	if err := r.state.Close(failure == nil && r.management.Ready()); err != nil && failure == nil {
 		failure = err
 	}
 	if err := r.lock.Close(); err != nil && failure == nil {

@@ -3,6 +3,7 @@ module github.com/achenglike/gather
 go 1.27.5
 
 require (
+	github.com/Microsoft/go-winio v0.6.2
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.64.0
 )
