@@ -120,12 +120,12 @@ func TestMigrationRollback(t *testing.T) {
 		t.Fatal("partial migration", err, count)
 	}
 	stop(t, s, true)
-	fixed, err := open(t.Context(), dir, []string{"INVALID IF REPLAYED", "CREATE TABLE partial(x)"})
+	fixed, err := open(t.Context(), dir, []string{"INVALID IF REPLAYED", "INVALID IF REPLAYED", "CREATE TABLE partial(x)"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var v int
-	if err = fixed.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 2 {
+	if err = fixed.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 3 {
 		t.Fatal(v, err)
 	}
 	stop(t, fixed, true)
@@ -171,7 +171,7 @@ func TestCloseRejectsChangedState(t *testing.T) {
 		want             error
 	}{
 		{"schema", "PRAGMA user_version=99", 99, 1, ErrVersion},
-		{"marker", "UPDATE runtime SET running=0", 1, 0, ErrState},
+		{"marker", "UPDATE runtime SET running=0", len(migrations), 0, ErrState},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := start(t, t.TempDir(), false)
@@ -195,4 +195,38 @@ func TestCloseRejectsChangedState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestV1UpgradeAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	v1 := []string{"CREATE TABLE runtime(id INTEGER PRIMARY KEY CHECK(id=1),running INTEGER NOT NULL CHECK(running IN (0,1))); INSERT INTO runtime VALUES(1,0);"}
+	old, err := open(t.Context(), dir, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop(t, old, true)
+	backup := t.TempDir()
+	if err = os.CopyFS(backup, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		s := start(t, dir, false)
+		var n int
+		if err = s.db.QueryRow("SELECT (SELECT count(*) FROM admin)+(SELECT count(*) FROM channels)+(SELECT count(*) FROM credentials)+(SELECT count(*) FROM audit)").Scan(&n); err != nil || n != 0 || s.version != 2 {
+			t.Fatal(n, err, s.version)
+		}
+		stop(t, s, true)
+	}
+	if _, err = open(t.Context(), dir, v1); err != ErrVersion {
+		t.Fatal(err)
+	}
+	restored := t.TempDir()
+	if err = os.CopyFS(restored, os.DirFS(backup)); err != nil {
+		t.Fatal(err)
+	}
+	old, err = open(t.Context(), restored, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop(t, old, true)
 }

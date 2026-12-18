@@ -65,3 +65,17 @@ func TestLog(t *testing.T) {
 		}
 	}
 }
+
+func TestInitialize(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(t.TempDir(), "admin")
+	var logs bytes.Buffer
+	args := []string{"init-admin", "--data-dir", dir, "--token-out", out}
+	if run(args, &logs) != 0 || run(args, &logs) == 0 {
+		t.Fatal(logs.String())
+	}
+	token, err := os.ReadFile(out)
+	if err != nil || bytes.Contains(logs.Bytes(), bytes.TrimSpace(token)) || strings.Contains(logs.String(), out) {
+		t.Fatal("token output", err)
+	}
+}

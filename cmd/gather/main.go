@@ -12,12 +12,14 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/achenglike/gather/internal/admin"
 	"github.com/achenglike/gather/internal/core"
 )
 
 type config struct {
-	listen, dir string
-	level       slog.Level
+	listen, dir, endpoint, master, tokenOut string
+	initAdmin                               bool
+	level                                   slog.Level
 }
 
 // Return only the name of a known field. Flag errors may include raw input.
@@ -25,7 +27,16 @@ func parse(args []string) (config, string) {
 	var c config
 	fs := flag.NewFlagSet("gather", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&c.listen, "listen", "127.0.0.1:8317", "IPv4 loopback address and port")
+	c.listen = "127.0.0.1:8317"
+	if len(args) > 0 && args[0] == "init-admin" {
+		args = args[1:]
+		c.initAdmin = true
+		fs.StringVar(&c.tokenOut, "token-out", "", "new private token file")
+	} else {
+		fs.StringVar(&c.listen, "listen", c.listen, "IPv4 loopback address and port")
+		fs.StringVar(&c.endpoint, "admin-endpoint", "", "private local management endpoint")
+		fs.StringVar(&c.master, "master-key-file", "", "private master key file")
+	}
 	base, err := os.UserConfigDir()
 	var dir string
 	if err == nil {
@@ -41,6 +52,21 @@ func parse(args []string) (config, string) {
 			}
 		}
 		return c, "arguments"
+	}
+	if c.initAdmin && c.tokenOut == "" {
+		return c, "token-out"
+	}
+	var invalid string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "admin-endpoint", "master-key-file", "token-out":
+			if f.Value.String() == "" || strings.ContainsRune(f.Value.String(), 0) {
+				invalid = f.Name
+			}
+		}
+	})
+	if invalid != "" {
+		return c, invalid
 	}
 	ap, err := netip.ParseAddrPort(c.listen)
 	if err != nil || !ap.Addr().Is4() || !ap.Addr().IsLoopback() || ap.Port() == 0 {
@@ -84,7 +110,15 @@ func run(args []string, out io.Writer) int {
 	log.Debug("config_validated")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if core.Run(ctx, c.listen, c.dir, log) != nil {
+	if c.initAdmin {
+		if err := admin.Init(ctx, c.dir, c.tokenOut); err != nil {
+			log.Error("initialization_failed", "reason", err.Error())
+			return 1
+		}
+		log.Info("admin_initialized")
+		return 0
+	}
+	if core.RunWithOptions(ctx, c.listen, c.dir, log, core.Options{AdminEndpoint: c.endpoint, MasterKeyFile: c.master}) != nil {
 		return 1
 	}
 	return 0
