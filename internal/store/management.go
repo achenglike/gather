@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 )
 
 // Endpoint and permission fields change together with the channel revision.
@@ -76,3 +77,32 @@ CREATE TABLE app_targets (
 );
 ALTER TABLE audit ADD COLUMN application TEXT NOT NULL DEFAULT '';
 ALTER TABLE audit ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;`
+
+// ChannelEndpointVersions reads only the identifiers needed for startup
+// validation. The caller holds the directory lock through Open.
+func ChannelEndpointVersions(ctx context.Context, dir string) (map[string]int64, error) {
+	versions := make(map[string]int64)
+	_, err := inspect(ctx, filepath.Join(dir, "gather.db"), len(migrations), func(ctx context.Context, db *sql.DB, version int) error {
+		if version < 2 { // Channels were introduced in schema version 2.
+			return nil
+		}
+		rows, err := db.QueryContext(ctx, "SELECT id, endpoint_version FROM channels")
+		if err != nil {
+			return ErrCorrupt
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var v int64
+			if rows.Scan(&id, &v) != nil {
+				return ErrCorrupt
+			}
+			versions[id] = v
+		}
+		if rows.Err() != nil {
+			return ErrCorrupt
+		}
+		return nil
+	})
+	return versions, err
+}

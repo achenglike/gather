@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -205,6 +206,120 @@ func TestReadiness(t *testing.T) {
 	}
 	if strings.Count(logs.String(), "state_failed") != 2 || strings.Count(logs.String(), "state_restored") != 2 {
 		t.Fatal(logs.String())
+	}
+}
+
+func TestGatewayPreflight(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	opts := Options{GatewayConfig: filepath.Join(t.TempDir(), "gateway.json")}
+	writeConfig := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(opts.GatewayConfig, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, body := range []string{"{", `{"listen":"0.0.0.0:8318"}`} {
+		writeConfig(body)
+		dir := filepath.Join(t.TempDir(), "new")
+		if _, err := startConfigured(t.Context(), local, dir, log, store.Open, opts); err == nil || !strings.HasPrefix(err.Error(), "invalid_gateway_config") {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Error("invalid config created a data directory")
+		}
+	}
+
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "gather.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE runtime(id INTEGER PRIMARY KEY, running INTEGER); INSERT INTO runtime VALUES(1,1); PRAGMA user_version=1"); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := net.Listen("tcp4", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().String()
+	probe.Close()
+	writeConfig(`{"listen":"` + addr + `","aliases":[{"name":"daily","channel_id":"missing","endpoint_version":1,"model":"test","protocols":["responses"]}]}`)
+	if _, err := startConfigured(t.Context(), local, dir, log, store.Open, opts); err == nil || err.Error() != "invalid_gateway_config: endpoint_version" {
+		t.Fatal(err)
+	}
+	var version, running int
+	if err := db.QueryRow("SELECT user_version, running FROM pragma_user_version, runtime").Scan(&version, &running); err != nil || version != 1 || running != 1 {
+		t.Fatal("failed startup changed previous state", version, running, err)
+	}
+	again, err := net.Listen("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.Close()
+}
+
+func TestGatewayListenerLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "gateway.json")
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	businessAddr := probe.Addr().String()
+	defer probe.Close()
+	config, _ := json.Marshal(map[string]any{"listen": businessAddr, "aliases": []any{}})
+	if err := os.WriteFile(configPath, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{GatewayConfig: configPath}
+	if _, err := startConfigured(t.Context(), local, dir, slog.New(slog.DiscardHandler), store.Open, opts); err == nil || err.Error() != "port_in_use" {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "gather.db")); !os.IsNotExist(err) {
+		t.Fatal("migrated before binding the business listener")
+	}
+	probe.Close()
+	r, err := startConfigured(t.Context(), local, dir, slog.New(slog.DiscardHandler), store.Open, Options{GatewayConfig: configPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.serve(ctx, http.HandlerFunc(r.health), drainTimeout) }()
+	finished := false
+	t.Cleanup(func() {
+		if !finished {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	resp, err := http.Get("http://" + r.listener.Addr().String() + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("health /v1/models = %d", resp.StatusCode)
+	}
+	resp, err = http.Get("http://" + r.business.Addr().String() + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("business /v1/models = %d", resp.StatusCode)
+	}
+	cancel()
+	finished = true
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := net.DialTimeout("tcp4", businessAddr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("business listener still open")
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +67,43 @@ func TestChannelProcess(t *testing.T) {
 	}
 	token := strings.TrimSpace(string(raw))
 	const marker = "synthetic-process-key-"
+	var posts atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
 	upstream := testupstream.NewDirectory(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			posts.Add(1)
+			if r.Header.Get("Authorization") != "Bearer "+marker+"3" || r.Header.Get("Cookie") != "" || r.Header.Get("Idempotency-Key") != "" || r.Header.Get("X-Api-Key") != "" {
+				t.Error("unsafe upstream headers")
+			}
+			var fields map[string]json.RawMessage
+			if json.NewDecoder(r.Body).Decode(&fields) != nil || string(fields["model"]) != `"test"` {
+				t.Error("invalid model")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				if fields["messages"] == nil {
+					t.Error("missing messages")
+				}
+				io.WriteString(w, `{"model":"test","choices":[{"message":{"content":"fixture-answer"},"finish_reason":"stop"}]}`)
+			case "/v1/responses":
+				if fields["input"] == nil {
+					t.Error("missing input")
+				}
+				if string(fields["input"]) == `"synthetic-private"` {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				io.WriteString(w, `{"model":"test","status":"completed","output":[]}`)
+			default:
+				t.Error("unexpected route")
+			}
+			return
+		}
 		if r.Method != "GET" || r.URL.Path != "/v1/models" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+marker) {
 			t.Error("unexpected request")
 		}
@@ -115,9 +152,13 @@ func TestChannelProcess(t *testing.T) {
 		}
 		return b
 	}
+	var gatewayFile string
 	start := func(master string, ready int) func() {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, binary, "--data-dir", path("data"), "--listen", addr, "--admin-endpoint", path("api"), "--master-key-file", path(master))
+		if gatewayFile != "" {
+			cmd.Args = append(cmd.Args, "--gateway-config", gatewayFile)
+		}
 		cmd.Env = append(os.Environ(), "FIXTURE_CERT="+path("cert"), "FIXTURE_PORT="+port)
 		cmd.Stdout = &stdout
 		stderr, err := cmd.StderrPipe()
@@ -264,4 +305,129 @@ func TestChannelProcess(t *testing.T) {
 		t.Fatal("unexpected side effect or credential retained", err)
 	}
 
+	// Start the same binary with a separate gateway and a business-only grant.
+	stop = start("master", 200)
+	request("POST", route+"/credentials", `{"endpoint_version":1,"key":"`+marker+`3"}`, c.Version, 200)
+	for _, action := range []string{"verify", "activate"} {
+		request("POST", route+"/credentials/3/"+action, "", c.Version, 200)
+	}
+	request("PATCH", route, `{"endpoint_version":1,"trust":"public","probe":false,"business":"public"}`, c.Version, 200)
+	first := c.ID
+	request("POST", "channels", `{"name":"B","endpoint":"https://example.com"}`, 0, 200)
+	second := c.ID
+	other := "channels/" + second
+	request("PATCH", other, `{"endpoint_version":1,"probe":true}`, c.Version, 200)
+	request("POST", other+"/credentials", `{"endpoint_version":1,"key":"`+marker+`4"}`, c.Version, 200)
+	for _, action := range []string{"verify", "activate"} {
+		request("POST", other+"/credentials/1/"+action, "", c.Version, 200)
+	}
+	request("PATCH", other, `{"endpoint_version":1,"trust":"public","business":"public"}`, c.Version, 200)
+	issue := func(channel string) (string, string) {
+		t.Helper()
+		if err := json.Unmarshal(request("GET", "recovery", "", 0, 200), &recovery); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(request("POST", "access-keys", `{"name":"chat","targets":[{"channel_id":"`+channel+`","endpoint_version":1}]}`, recovery.Version, 200), &app); err != nil {
+			t.Fatal(err)
+		}
+		return app.Application.ID, app.Token
+	}
+	idA, keyA := issue(first)
+	_, keyB := issue(second)
+	stop()
+	business, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := business.Addr().String()
+	business.Close()
+	gatewayFile = path("gateway.json")
+	write("gateway.json", []byte(`{"listen":"`+address+`","aliases":[{"name":"daily-chat","channel_id":"`+first+`","endpoint_version":1,"model":"test","protocols":["chat.completions","responses"]},{"name":"other","channel_id":"`+second+`","endpoint_version":1,"model":"test","protocols":["responses"]}]}`))
+	invoke := func(key, endpoint, body string) (int, string) {
+		method := "POST"
+		if body == "" {
+			method = "GET"
+		}
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+address+"/v1/"+endpoint, strings.NewReader(body))
+		if err != nil {
+			t.Error(err)
+			return 0, ""
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Cookie", "synthetic-private")
+		req.Header.Set("X-Api-Key", "synthetic-private")
+		req.Header.Set("Idempotency-Key", "synthetic-private")
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return 0, ""
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		if err != nil || res.Header.Get("X-Request-ID") == "" || res.Header.Get("Cache-Control") != "no-store" || bytes.Contains(data, []byte(marker)) || bytes.Contains(data, []byte(key)) || bytes.Contains(data, []byte("synthetic-private")) {
+			t.Error("response headers or redaction")
+		}
+		return res.StatusCode, string(data)
+	}
+	stop = start("wrong", 503)
+	if status, _ := invoke(keyA, "models", ""); status != 503 {
+		t.Fatal(status)
+	}
+	stop()
+	stop = start("master", 503)
+	if err = json.Unmarshal(request("GET", "recovery", "", 0, 200), &recovery); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "recovery/confirm", `{"recovery_id":"`+recovery.ID+`"}`, recovery.Version, 200)
+	checkHealth("/readyz", 200)
+	if status, b := invoke(keyA, "models", ""); status != 200 || !strings.Contains(b, "daily-chat") || strings.Contains(b, "other") || strings.Contains(b, first) {
+		t.Fatal("A list")
+	}
+	if status, b := invoke(keyB, "models", ""); status != 200 || !strings.Contains(b, "other") || strings.Contains(b, "daily-chat") {
+		t.Fatal("B list")
+	}
+	chat := `{"model":"daily-chat","messages":[{"role":"user","content":"hello"}]}`
+	if status, _ := invoke(keyB, "chat/completions", chat); status != 403 || upstream.Received.Load() != 4 {
+		t.Fatal("unexpected dispatch", status)
+	}
+	if status, b := invoke(keyA, "chat/completions", chat); status != 200 || !strings.Contains(b, "fixture-answer") {
+		t.Fatal("chat", status)
+	}
+	if status, b := invoke(keyA, "responses", `{"model":"daily-chat","input":"hello"}`); status != 200 || !strings.Contains(b, "completed") {
+		t.Fatal("responses", status)
+	}
+	result := make(chan int, 1)
+	go func() {
+		status, _ := invoke(keyA, "responses", `{"model":"daily-chat","input":"synthetic-private"}`)
+		result <- status
+	}()
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("missing POST")
+	}
+	if err = json.Unmarshal(request("GET", "recovery", "", 0, 200), &recovery); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "access-keys/"+idA+"/revoke", "", recovery.Version, 200)
+	close(release)
+	if status := <-result; status != 401 || posts.Load() != 3 {
+		t.Fatal("stale result or replay", status, posts.Load())
+	}
+	stop()
+	for _, secret := range []string{keyA, keyB, marker, "synthetic-private", "fixture-answer"} {
+		if strings.Contains(events.String(), secret) {
+			t.Fatal("log leak")
+		}
+		for _, suffix := range []string{"", "-wal"} {
+			b, err := os.ReadFile(path("data/gather.db" + suffix))
+			if err != nil && !os.IsNotExist(err) || bytes.Contains(b, []byte(secret)) {
+				t.Fatal("persistent leak", err)
+			}
+		}
+	}
+	if !strings.Contains(events.String(), `"outcome":"COMPLETED"`) {
+		t.Fatal("missing gateway diagnostics")
+	}
 }

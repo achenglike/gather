@@ -82,11 +82,13 @@ func validDNS(name string) bool {
 	return true
 }
 
-func directoryURL(endpoint string) string {
+func directoryURL(endpoint string) string { return apiURL(endpoint, "models") }
+
+func apiURL(endpoint, route string) string {
 	// normalize has already validated every escaped segment.
 	last, _ := url.PathUnescape(endpoint[strings.LastIndexByte(endpoint, '/')+1:])
 	if last != "v1" {
 		endpoint += "/v1"
 	}
-	return endpoint + "/models"
+	return endpoint + "/" + route
 }

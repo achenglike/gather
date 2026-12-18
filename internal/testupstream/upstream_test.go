@@ -37,6 +37,13 @@ func TestResponses(t *testing.T) {
 		if u.Received.Load() != 1 {
 			t.Fatal("unexpected request count")
 		}
+		wait(t, u.FirstWrite)
+		if string(<-u.Body) != "synthetic" || (<-u.Headers).Get("Content-Type") != "text/plain" {
+			t.Fatal("incorrect first request")
+		}
+		if u.Bytes.Load() != int64(len("synthetic")) {
+			t.Fatal("unexpected request bytes", u.Bytes.Load())
+		}
 		switch mode {
 		case Success:
 			if err != nil || resp.StatusCode != 200 || string(b) != "ok" || u.Completed.Load() != 1 {
