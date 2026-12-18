@@ -20,19 +20,22 @@ import (
 )
 
 type Service struct {
-	network    network
-	timeout    time.Duration
-	master     []byte
-	now        func() time.Time
-	db         *store.Store
-	id         identity
-	blocked    atomic.Bool
-	mu         sync.Mutex
-	channels   map[string]Channel
-	inflight   map[string]context.CancelFunc
-	reason     string
-	recoveryID string
-	revision   int64
+	network           network
+	timeout           time.Duration
+	master            []byte
+	now               func() time.Time
+	db                *store.Store
+	id                identity
+	blocked           atomic.Bool
+	mu                sync.Mutex
+	channels          map[string]Channel
+	apps              map[string]application
+	appHistory        map[string]appHistory
+	businessStoppedAt map[string]int64
+	inflight          map[string]context.CancelFunc
+	reason            string
+	recoveryID        string
+	revision          int64
 }
 
 func New(ctx context.Context, db *store.Store, dir, master string, enabled bool) (*Service, error) {
@@ -40,7 +43,12 @@ func New(ctx context.Context, db *store.Store, dir, master string, enabled bool)
 }
 
 func newService(ctx context.Context, db *store.Store, dir, master string, enabled bool, outbound network) (*Service, error) {
-	s := &Service{db: db, network: outbound, timeout: checkTimeout, now: time.Now, inflight: make(map[string]context.CancelFunc)}
+	s := &Service{
+		db: db, network: outbound, timeout: checkTimeout, now: time.Now,
+		inflight:          make(map[string]context.CancelFunc),
+		appHistory:        make(map[string]appHistory),
+		businessStoppedAt: make(map[string]int64),
+	}
 	if enabled || master != "" {
 		id, err := readIdentity(ctx, db)
 		if err != nil && (enabled || err != errMissing) {
@@ -59,6 +67,10 @@ func newService(ctx context.Context, db *store.Store, dir, master string, enable
 		if err != nil {
 			return err
 		}
+		s.apps, err = loadApplications(tx, s.channels, "")
+		if err != nil {
+			return err
+		}
 		if s.checkKeys(tx) != nil {
 			s.block("credential_unavailable")
 		}
@@ -67,7 +79,7 @@ func newService(ctx context.Context, db *store.Store, dir, master string, enable
 	if err != nil {
 		return nil, store.ErrState
 	}
-	if s.Ready() && db.Unclean && len(s.channels) > 0 {
+	if s.Ready() && db.Unclean && (len(s.channels) > 0 || len(s.apps) > 0) {
 		s.block("unclean_shutdown")
 	}
 	return s, nil
@@ -80,7 +92,8 @@ type problem struct {
 	code   string
 }
 
-func (p problem) Error() string { return p.code }
+func (p problem) Error() string   { return p.code }
+func (p problem) StatusCode() int { return p.status }
 
 func randomID() string {
 	var b [16]byte
@@ -117,6 +130,9 @@ func (s *Service) handle(r *http.Request) (any, error) {
 	if r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.IsAbs() {
 		return nil, problem{400, "invalid_target"}
 	}
+	if r.URL.Path == appRoute || strings.HasPrefix(r.URL.Path, appRoute+"/") {
+		return s.appRequest(r)
+	}
 	ctx := r.Context()
 	switch r.URL.Path {
 	case "/admin/v1/recovery":
@@ -129,6 +145,7 @@ func (s *Service) handle(r *http.Request) (any, error) {
 				"reason":      s.reason,
 				"blocked":     !s.Ready(),
 				"channels":    s.list(),
+				"access_keys": s.appList(),
 			}, nil
 		}
 	case "/admin/v1/recovery/confirm":

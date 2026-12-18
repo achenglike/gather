@@ -294,6 +294,9 @@ func (s *Service) commit(ctx context.Context, c Channel, action string, key int6
 		return Channel{}, err
 	}
 	s.revision = revision
+	if old, ok := s.channels[c.ID]; ok && old.Business != "none" && c.Business == "none" {
+		s.businessStoppedAt[c.ID] = revision
+	}
 	s.channels[c.ID] = c
 	return c, nil
 }

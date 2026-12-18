@@ -136,7 +136,7 @@ func TestChannelProcess(t *testing.T) {
 				break
 			}
 		}
-		for route, want := range map[string]int{"/readyz": ready, "/livez": 200, "/admin/v1/channels": 404} {
+		for route, want := range map[string]int{"/readyz": ready, "/livez": 200, "/admin/v1/channels": 404, "/admin/v1/access-keys": 404, "/v1/models": 404} {
 			resp, err := http.Get("http://" + addr + route)
 			if err != nil {
 				t.Fatal(err)
@@ -204,4 +204,64 @@ func TestChannelProcess(t *testing.T) {
 		t.Fatal(audits, wrapped, err)
 	}
 	t.Log("audit records", audits, "wrapped keys", wrapped)
+
+	// Simulate an audit failure in a real process. Only the application
+	// revocation fails, then the next boot must require confirmation.
+	if _, err = db.Exec(`CREATE TRIGGER fail_app BEFORE INSERT ON audit WHEN NEW.action='app_revoke'
+ BEGIN SELECT RAISE(ABORT,'test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	stop = start("master", 200)
+	var app struct {
+		Version     int64
+		Token       string
+		Application struct{ ID, State string }
+	}
+	if err = json.Unmarshal(request("POST", "access-keys", `{"name":"editor"}`, int64(audits), 200), &app); err != nil || app.Token == "" {
+		t.Fatal("create app", err)
+	}
+	appPath := "access-keys/" + app.Application.ID
+	failed := request("POST", appPath+"/revoke", "", app.Version, 503)
+	if !bytes.Contains(failed, []byte("restriction_not_saved")) {
+		t.Fatal("missing persistence warning")
+	}
+	checkHealth := func(route string, want int) {
+		t.Helper()
+		res, err := http.Get("http://" + addr + route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Fatal(route, res.StatusCode)
+		}
+	}
+	checkHealth("/livez", 200)
+	checkHealth("/readyz", 503)
+	stop()
+	if _, err = db.Exec("DROP TRIGGER fail_app"); err != nil {
+		t.Fatal(err)
+	}
+	stop = start("master", 503)
+	current := request("GET", "recovery", "", 0, 200)
+	if !bytes.Contains(current, []byte(app.Application.ID)) || bytes.Contains(current, []byte(app.Token)) {
+		t.Fatal("invalid recovery view")
+	}
+	request("POST", appPath+"/revoke", "", app.Version, 200)
+	if err = json.Unmarshal(request("GET", "recovery", "", 0, 200), &recovery); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "recovery/confirm", `{"recovery_id":"`+recovery.ID+`"}`, recovery.Version, 200)
+	checkHealth("/readyz", 200)
+	stop()
+	stop = start("master", 200)
+	if err = json.Unmarshal(request("GET", appPath, "", 0, 200), &app); err != nil || app.Application.State != "revoked" {
+		t.Fatal("revocation lost", err)
+	}
+	stop()
+	var digests int
+	if err = db.QueryRow("SELECT count(digest) FROM applications").Scan(&digests); err != nil || digests != 0 || strings.Contains(events.String(), app.Token) || stdout.Len() != 0 || upstream.Received.Load() != 2 {
+		t.Fatal("unexpected side effect or credential retained", err)
+	}
+
 }

@@ -24,7 +24,7 @@ func connect(path, mode string) (*sql.DB, error) {
 	if filepath.VolumeName(path) != "" {
 		name = "/" + name
 	}
-	uri := url.URL{Scheme: "file", Path: name, RawQuery: "mode=" + mode}
+	uri := url.URL{Scheme: "file", Path: name, RawQuery: url.Values{"mode": {mode}, "_pragma": {"foreign_keys(1)"}}.Encode()}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, ErrOpen
